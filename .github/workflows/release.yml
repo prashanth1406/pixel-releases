@@ -1,0 +1,180 @@
+# Builds and releases Pixel. Started by hand: Actions → release → Run
+# workflow, choosing patch, minor or major.
+#
+# Pixel's code is in the private prashanth1406/pixel. This workflow lives in
+# this public repo because Actions minutes are free here (a private repo gets
+# 2,000 a month, and each macOS minute counts as 10). It checks the code out
+# with SOURCE_TOKEN, runs the tests, bumps the version, commits and tags it
+# (vX.Y.Z) in the code repo, then builds the installers for all three OSes
+# into a draft release here. Publish the draft to offer it through the updater.
+# The code itself is never copied here; the build logs are public, secrets
+# in them are masked.
+#
+# Repository secrets (Settings → Secrets and variables → Actions):
+#   SOURCE_TOKEN                        a fine-grained token with Contents: read and
+#                                       write on prashanth1406/pixel only
+#   TAURI_SIGNING_PRIVATE_KEY           contents of ~/.tauri/pixel.key (signs updates)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password (leave out if none)
+# macOS builds are signed with a Developer ID and notarized by Apple:
+#   APPLE_CERTIFICATE                   base64 of the Developer ID Application .p12
+#   APPLE_CERTIFICATE_PASSWORD          the .p12's password
+#   APPLE_SIGNING_IDENTITY              "Developer ID Application: <name> (<team id>)"
+#   APPLE_ID, APPLE_PASSWORD            Apple ID and an app-specific password, for notarizing
+#   APPLE_TEAM_ID                       the developer team's ID
+# Windows installers are not code-signed yet.
+
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+# One run at a time, so two releases can't take the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: prashanth1406/pixel
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libssl-dev libxss-dev libdbus-1-dev patchelf
+      - run: npm ci
+      - run: npx svelte-check
+      - run: npx vitest run
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  bump:
+    needs: test
+    runs-on: ubuntu-22.04
+    permissions: {}
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }} # also pushes the bump commit and tag
+          ref: main # the latest main, in case it moved while the tests ran
+      - id: bump
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          current=$(node -p "require('./package.json').version")
+          IFS=. read -r major minor patch <<< "$current"
+          case "$BUMP" in
+            major) version="$((major + 1)).0.0" ;;
+            minor) version="$major.$((minor + 1)).0" ;;
+            *) version="$major.$minor.$((patch + 1))" ;;
+          esac
+          for f in package.json package-lock.json src-tauri/tauri.conf.json; do
+            V="$version" node -e '
+              const fs = require("fs"), f = process.argv[1], j = JSON.parse(fs.readFileSync(f));
+              j.version = process.env.V;
+              if (j.packages && j.packages[""]) j.packages[""].version = process.env.V;
+              fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");' "$f"
+          done
+          # The first version line of [package], and pixel's entry in Cargo.lock.
+          sed -i "0,/^version = \".*\"/s//version = \"$version\"/" src-tauri/Cargo.toml
+          sed -i "/^name = \"pixel\"$/{n;s/^version = \".*\"/version = \"$version\"/}" src-tauri/Cargo.lock
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # [skip ci]: the code repo's own test run isn't needed for a version bump.
+          git commit -am "Release v$version [skip ci]"
+          git tag "v$version"
+          git push origin HEAD:main "v$version"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: bump
+    permissions:
+      contents: write # creates the draft release in this repo
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest # Apple silicon
+            args: --bundles app,dmg
+          - os: macos-latest # Intel, cross-built (GitHub is retiring its Intel runners)
+            target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin --bundles app,dmg
+          - os: windows-latest
+            args: --bundles msi
+          - os: ubuntu-22.04
+            args: --bundles deb,appimage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ needs.bump.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.target }}
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libssl-dev libxss-dev libdbus-1-dev patchelf
+      - run: npm ci
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # macOS only (ignored elsewhere): sign with the Developer ID, then notarize.
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          owner: prashanth1406
+          repo: pixel-releases
+          releaseCommitish: main # this repo's only branch; it holds just a README and this workflow
+          tagName: v__VERSION__ # the version in tauri.conf.json
+          releaseName: Pixel v__VERSION__
+          releaseBody: Download the installer for your system below.
+          releaseDraft: true
+          prerelease: false
+          # Also uploads latest.json, which the updater reads from the
+          # latest published release (see plugins.updater in tauri.conf.json).
+          uploadUpdaterJson: true
+          args: ${{ matrix.args }}
